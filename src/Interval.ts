@@ -333,25 +333,31 @@ export class Interval {
 		return result;
 	}
 
-	/** Split at specific instants. Instants outside the interval are ignored. */
+	/**
+	 * Split at specific instants. Instants outside the interval are ignored.
+	 *
+	 * The pieces are bounded by the DateTimes themselves, as in Luxon: this
+	 * interval's start and end, and each cut point in the zone it was given
+	 * in. Rebuilding them from epoch milliseconds put every new boundary in
+	 * UTC, which changed their wall clock and the calendar maths on them.
+	 * NAMED DEVIATION: a cut point equal to the start is ignored, where Luxon
+	 * keeps it and returns an empty first piece.
+	 */
 	splitAt(...dts: DateInput[]): Interval[] {
+		const start = this.#start.toMillis();
+		const end = this.#end.toMillis();
 		const points = dts
-			.map((d) => DateTime.from(d).toMillis())
-			.filter((ms) => ms > this.#start.toMillis() && ms < this.#end.toMillis())
-			.sort((a, b) => a - b);
+			.map((d) => DateTime.from(d))
+			.filter((d) => d.toMillis() > start && d.toMillis() < end)
+			.sort((a, b) => a.toMillis() - b.toMillis());
 
 		const result: Interval[] = [];
-		let prev = this.#start.toMillis();
+		let prev = this.#start;
 		for (const p of points) {
-			result.push(
-				Interval.fromDateTimes(
-					DateTime.fromMillis(prev),
-					DateTime.fromMillis(p),
-				),
-			);
+			result.push(Interval.fromDateTimes(prev, p));
 			prev = p;
 		}
-		result.push(Interval.fromDateTimes(DateTime.fromMillis(prev), this.#end));
+		result.push(Interval.fromDateTimes(prev, this.#end));
 		return result;
 	}
 

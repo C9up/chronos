@@ -517,6 +517,54 @@ describe("chronos > Interval (36.9)", () => {
 		expect(defined(parts[1]).start.toISO()).toBe(FEB1);
 	});
 
+	it("splitAt keeps each boundary's DateTime and zone (bug 033)", () => {
+		// Around the spring-forward night in Paris: 2026-03-29 02:00 -> 03:00.
+		const start = new DateTime("2026-03-28T23:00:00.000Z").setZone(
+			"Europe/Paris",
+		);
+		const end = new DateTime("2026-03-29T05:00:00.000Z").setZone(
+			"Europe/Paris",
+		);
+		const cut = new DateTime("2026-03-29T01:30:00.000Z").setZone(
+			"Europe/Paris",
+		);
+		const parts = Interval.fromDateTimes(start, end).splitAt(cut);
+
+		expect(parts.length).toBe(2);
+		const bounds = parts.flatMap((p) => [p.start, p.end]);
+		expect(bounds.map((b) => b.toMillis())).toEqual([
+			start.toMillis(),
+			cut.toMillis(),
+			cut.toMillis(),
+			end.toMillis(),
+		]);
+		expect(bounds.map((b) => b.zoneName)).toEqual([
+			"Europe/Paris",
+			"Europe/Paris",
+			"Europe/Paris",
+			"Europe/Paris",
+		]);
+		expect(defined(parts[0]).end.toISO()).toBe("2026-03-29T03:30:00.000+02:00");
+	});
+
+	it("splitAt keeps the zone a cut point was given in, like Luxon", () => {
+		const start = new DateTime("2026-01-01T00:00:00.000Z").setZone(
+			"Europe/Paris",
+		);
+		const end = new DateTime("2026-01-03T00:00:00.000Z").setZone(
+			"Europe/Paris",
+		);
+		const cut = new DateTime("2026-01-02T00:00:00.000Z").setZone(
+			"America/New_York",
+		);
+		const [first, second] = Interval.fromDateTimes(start, end).splitAt(cut);
+
+		expect(defined(first).start.zoneName).toBe("Europe/Paris");
+		expect(defined(first).end.zoneName).toBe("America/New_York");
+		expect(defined(second).start.zoneName).toBe("America/New_York");
+		expect(defined(second).end.zoneName).toBe("Europe/Paris");
+	});
+
 	it("splitBy 7-day chunks", () => {
 		const iv = Interval.fromDateTimes(JAN1, JAN15);
 		const parts = iv.splitBy({ amount: 7, unit: "day" });
