@@ -16,6 +16,12 @@
       "import": "./src/atlas.ts"
     }
   },
+  "imports": {
+    "#engine": {
+      "react-native": "./src/engine.rn.ts",
+      "default": "./src/engine.ts"
+    }
+  },
   "files": [
     "LICENSE",
     "THIRD-PARTY-NOTICES.md",
@@ -50,8 +56,17 @@
     "@c9up/chronos-darwin-arm64": "0.1.19",
     "@c9up/chronos-win32-x64-msvc": "0.1.19"
   },
+  "peerDependencies": {
+    "@c9up/orbit": ">=0.1.4"
+  },
+  "peerDependenciesMeta": {
+    "@c9up/orbit": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",
+    "@c9up/orbit": "^0.1.4",
     "@types/node": "^22.20.1",
     "@vitest/coverage-v8": "4.1.12",
     "typescript": "^6.0.3",
@@ -72,6 +87,13 @@
       "./atlas": {
         "types": "./dist/atlas.d.ts",
         "import": "./dist/atlas.js"
+      }
+    },
+    "imports": {
+      "#engine": {
+        "react-native": "./dist/engine.rn.js",
+        "types": "./dist/engine.d.ts",
+        "default": "./dist/engine.js"
       }
     },
     "access": "public"

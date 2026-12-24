@@ -20,7 +20,7 @@ The Rust engine is required — there is no JavaScript fallback. In Node, each p
 | macOS arm64 | `@c9up/chronos-darwin-arm64` |
 | Windows x64 | `@c9up/chronos-win32-x64-msvc` |
 
-Your package manager installs only the one that matches the machine (`os`, `cpu` and `libc` fields), so an install downloads one binary and needs no Rust toolchain. An install run with optional dependencies omitted (`--no-optional`, `--omit=optional`) skips it. In a browser, chronos runs the WASM build, which ships in `@c9up/chronos` itself.
+Your package manager installs only the one that matches the machine (`os`, `cpu` and `libc` fields), so an install downloads one binary and needs no Rust toolchain. An install run with optional dependencies omitted (`--no-optional`, `--omit=optional`) skips it. In a browser, chronos runs the WASM build, which ships in `@c9up/chronos` itself. In an `@c9up/orbit` app, whose JS has neither, it calls the app's native module `ChronosEngine`: the same Rust, built into the app. The app's bundler makes that choice, through the `react-native` condition of the package's `#engine` import.
 
 If the engine is missing, the first call throws `E_CHRONOS_ENGINE_REQUIRED`, naming the package to install:
 
