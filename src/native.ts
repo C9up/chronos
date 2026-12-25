@@ -38,6 +38,20 @@ export type NativeChronos = typeof import("./native/generated.js");
  */
 const PACKAGE_NAME = "@c9up/chronos";
 
+/** The oldest Node major the platform packages accept, their `engines.node`. */
+const MIN_NODE_MAJOR = 24;
+
+/**
+ * What to do when `node` is too old for the platform packages, or `undefined`
+ * when it is recent enough. On an older Node the package manager skips them
+ * without a word, and asking for another install would change nothing.
+ */
+function outdatedNodeFix(node: string): string | undefined {
+	return Number.parseInt(node, 10) < MIN_NODE_MAJOR
+		? `Node ${node} detected: the native binaries require Node ${MIN_NODE_MAJOR} or later, and the package manager silently skips them on an older one. Upgrade Node, then reinstall the dependencies.`
+		: undefined;
+}
+
 /** Node's `platform-arch` → the suffix napi-rs builds under. */
 const NAPI_TARGETS: Record<string, string> = {
 	"linux-x64": "linux-x64-gnu",
@@ -74,6 +88,7 @@ function nodeRemedy(
 	target: string,
 	suffix: string | undefined,
 	platformPackage: string | undefined,
+	node: string,
 ): string {
 	if (suffix === undefined) {
 		return `no prebuilt binary for ${target}; chronos ships one for ${Object.keys(NAPI_TARGETS).join(", ")}.`;
@@ -81,6 +96,8 @@ function nodeRemedy(
 	if (platformPackage === undefined) {
 		return `index.${suffix}.node failed to load. Rebuild it: cd packages/chronos && pnpm build:napi`;
 	}
+	const outdatedNode = outdatedNodeFix(node);
+	if (outdatedNode !== undefined) return outdatedNode;
 	const musl = target.startsWith("linux-")
 		? " On Alpine/musl, the gnu binary will not load — build the musl target."
 		: "";
@@ -93,17 +110,19 @@ function nodeRemedy(
 
 if (isNode) {
 	let target = "unknown";
+	let node = "unknown";
 	let suffix: string | undefined;
 	let platformPackage: string | undefined;
 	try {
 		const { createRequire } = await import("node:module");
 		const { dirname, join } = await import("node:path");
 		const { fileURLToPath } = await import("node:url");
-		const { arch, platform } = await import("node:process");
+		const { arch, platform, versions } = await import("node:process");
 
 		const nodeRequire = createRequire(import.meta.url);
 		const currentDir = dirname(fileURLToPath(import.meta.url));
 		target = `${platform}-${arch}`;
+		node = versions.node;
 		suffix = NAPI_TARGETS[target];
 		if (suffix !== undefined) {
 			// The local file first: a checkout builds it there (`build:napi`), so
@@ -122,7 +141,7 @@ if (isNode) {
 	} catch (e) {
 		loadError = e;
 	}
-	unavailableFix = nodeRemedy(target, suffix, platformPackage);
+	unavailableFix = nodeRemedy(target, suffix, platformPackage, node);
 } else {
 	try {
 		// wasm-bindgen preserves Rust snake_case names (start_of, end_of, etc.)
