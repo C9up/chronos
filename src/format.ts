@@ -215,6 +215,7 @@ export function parseFormat(fmt: string): Token[] {
 
 function pad(n: number | string, width = 0): string {
 	const value = typeof n === "number" ? n : Number(n);
+	if (width === 2 && value >= 0 && value < 10) return `0${value}`;
 	const sign = value < 0 ? "-" : "";
 	return sign + String(Math.abs(value)).padStart(width, "0");
 }
@@ -293,7 +294,6 @@ function weekdayName(
 
 function tokenToString(token: string, ctx: FormatContext): string {
 	const p = ctx.parts;
-	const english = isEnglish(ctx.locale);
 	switch (token) {
 		case "S":
 			return pad(p.millisecond);
@@ -333,7 +333,7 @@ function tokenToString(token: string, ctx: FormatContext): string {
 		case "z":
 			return ctx.zone;
 		case "a":
-			return english
+			return isEnglish(ctx.locale)
 				? p.hour < 12
 					? "AM"
 					: "PM"
@@ -384,19 +384,19 @@ function tokenToString(token: string, ctx: FormatContext): string {
 		case "yyyyyy":
 			return pad(p.year, 6);
 		case "G":
-			return english
+			return isEnglish(ctx.locale)
 				? p.year > 0
 					? "AD"
 					: "BC"
 				: intlPart(ctx, { era: "short" }, "era");
 		case "GG":
-			return english
+			return isEnglish(ctx.locale)
 				? p.year > 0
 					? "Anno Domini"
 					: "Before Christ"
 				: intlPart(ctx, { era: "long" }, "era");
 		case "GGGGG":
-			return english
+			return isEnglish(ctx.locale)
 				? p.year > 0
 					? "A"
 					: "B"
@@ -440,9 +440,22 @@ function tokenToString(token: string, ctx: FormatContext): string {
 	}
 }
 
+/** Formats already read: an application writes a handful, over and over. */
+const parsedFormats = new Map<string, readonly Token[]>();
+const MAX_PARSED_FORMATS = 256;
+
+function tokensOf(fmt: string): readonly Token[] {
+	const known = parsedFormats.get(fmt);
+	if (known !== undefined) return known;
+	const tokens = parseFormat(fmt);
+	if (parsedFormats.size >= MAX_PARSED_FORMATS) parsedFormats.clear();
+	parsedFormats.set(fmt, tokens);
+	return tokens;
+}
+
 export function formatLuxon(fmt: string, ctx: FormatContext): string {
 	let out = "";
-	for (const token of parseFormat(fmt)) {
+	for (const token of tokensOf(fmt)) {
 		out += token.literal ? token.val : tokenToString(token.val, ctx);
 	}
 	return out;

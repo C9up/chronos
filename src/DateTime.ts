@@ -1,12 +1,11 @@
 /**
  * DateTime — immutable UTC datetime value object for the Ream framework.
  *
- * **All operations route through the Rust `chronos-engine` via NAPI.** There
- * is no TS fallback — timezone math, DST transitions, and RFC 5545 recurrence
- * are too complex to maintain a correct TS mirror. If the NAPI binary is
- * missing, every method throws immediately with a clear "build the engine"
- * message. This is the same contract as Atlas (SQL compilation requires the
- * Rust atlas-query binary).
+ * Zones, DST transitions, SQL/RFC parsing and recurrences belong to the Rust
+ * `chronos-engine`, with no TS fallback: they are too complex to mirror, and
+ * without the binary they throw a clear "build the engine" message. Plain UTC
+ * steps and calendar fields are integer arithmetic, done here on epoch
+ * milliseconds (see `utc.ts`): crossing into the engine cost more than the work.
  *
  * @implements Epic 36 — Chronos
  */
@@ -45,6 +44,14 @@ import {
 	parseWithFormat,
 	utcDayMs,
 } from "./parse.js";
+import {
+	addUtc,
+	diffUtc,
+	endOfUtc,
+	MAX_MS,
+	MIN_MS,
+	startOfUtc,
+} from "./utc.js";
 
 export type DateUnit =
 	| "second"
@@ -152,9 +159,12 @@ function daysInMonthOf(year: number, month: number): number {
 const ISO_8601 =
 	/^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?(?:\s?([Zz])|\s?([+-])(\d{2})(?::?(\d{2}))?)?)?$/;
 
-/** First and last instants a value may hold: what a four-digit ISO year writes. */
-const MIN_MS = -62_167_219_200_000; // 0000-01-01T00:00:00.000Z
-const MAX_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+/**
+ * Since 1973 every offset of the tz database is a whole number of minutes
+ * (Liberia left -0:44:30 in January 1972): the engine's `zoneOffset`, which
+ * answers in minutes, is then exact.
+ */
+const WHOLE_MINUTE_OFFSETS_FROM_MS = 94_694_400_000; // 1973-01-01
 
 interface WallClock {
 	year: number;
@@ -220,8 +230,8 @@ function wallClockMs(c: WallClock, zone: string): number {
 	return Date.parse(nativeChronos().fromLocal(naive, zone)) + c.millisecond;
 }
 
-/** The canonical UTC ISO string of an instant, refusing what chronos cannot hold. */
-function isoOfMs(ms: number, input: () => string): string {
+/** The instant itself, refusing what chronos cannot hold. */
+function heldMs(ms: number, input: () => string): number {
 	if (!Number.isFinite(ms)) {
 		throw new E_CHRONOS_INVALID_DATE([`Invalid date ${input()}`]);
 	}
@@ -230,7 +240,7 @@ function isoOfMs(ms: number, input: () => string): string {
 			`Date ${input()} is out of range: years are limited to 0000-9999.`,
 		]);
 	}
-	return new Date(ms).toISOString();
+	return ms;
 }
 
 /**
@@ -372,7 +382,7 @@ function instantOfParsed(
 			parsed.zone === "UTC"
 				? 0
 				: nativeChronos().zoneOffset(
-						isoOfMs(atOffset, () => `'${parsed.zone}'`),
+						new Date(heldMs(atOffset, () => `'${parsed.zone}'`)).toISOString(),
 						parsed.zone,
 					);
 		if (zoneOffset === parsed.offset) return atOffset;
@@ -381,7 +391,7 @@ function instantOfParsed(
 }
 
 /** Read an ISO 8601 string; an offset-less one is a wall clock in `zone`. */
-function parseIso(raw: string, zone: string): string {
+function parseIso(raw: string, zone: string): number {
 	const m = ISO_8601.exec(raw);
 	if (!m) {
 		throw new E_CHRONOS_INVALID_DATE([
@@ -414,13 +424,13 @@ function parseIso(raw: string, zone: string): string {
 	} else {
 		ms = wallClockMs(c, zone);
 	}
-	return isoOfMs(ms, () => `'${raw}'`);
+	return heldMs(ms, () => `'${raw}'`);
 }
 
-function toIso(value: DateInput, zone = "UTC"): string {
-	if (value instanceof DateTime) return value.toISO();
+function toMs(value: DateInput, zone = "UTC"): number {
+	if (value instanceof DateTime) return value.toMillis();
 	if (value instanceof Date) {
-		return isoOfMs(value.getTime(), () => "(JS Date)");
+		return heldMs(value.getTime(), () => "(JS Date)");
 	}
 	if (typeof value !== "string") {
 		throw new E_CHRONOS_INVALID_ARGUMENT([
@@ -428,10 +438,6 @@ function toIso(value: DateInput, zone = "UTC"): string {
 		]);
 	}
 	return parseIso(value, zone);
-}
-
-function toMs(value: DateInput): number {
-	return new Date(toIso(value)).getTime();
 }
 
 const CASUAL_UNIT_MS: Readonly<Record<string, number>> = {
@@ -729,61 +735,43 @@ function formatFromIsoString(iso: string, pattern: string): string {
 	return out;
 }
 
-function calendarPartsFromIso(iso: string): CalendarParts {
-	// Parse from ISO string directly — handles both UTC and zoned strings.
-	const isoMatch =
-		/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/.exec(iso);
-	if (!isoMatch) {
-		throw new E_CHRONOS_INTERNAL([`Cannot parse ISO for calendar: ${iso}`]);
-	}
-	const year = Number(isoMatch[1]);
-	const month = Number(isoMatch[2]);
-	const day = Number(isoMatch[3]);
-	const hour = Number(isoMatch[4]);
-	const minute = Number(isoMatch[5]);
-	const second = Number(isoMatch[6]);
-	const millisecond =
-		isoMatch[7] != null ? Math.round(Number(`0.${isoMatch[7]}`) * 1000) : 0;
+/** The calendar of a wall clock, given as the instant UTC reads it at. */
+function calendarPartsOf(wallMs: number): CalendarParts {
+	const d = new Date(wallMs);
+	const year = d.getUTCFullYear();
+	const month = d.getUTCMonth() + 1;
+	const day = d.getUTCDate();
 	const isLeapYear = isLeapYearOf(year);
 	const daysPerMonth = daysPerMonthOf(year);
-	const daysInMonth = daysPerMonth[month - 1] ?? 31;
-	const daysInYear = isLeapYear ? 366 : 365;
 	let ordinal = day;
-	for (const days of daysPerMonth.slice(0, month - 1)) ordinal += days;
-	const localDate = new Date(Date.UTC(year, month - 1, day));
-	const weekday = localDate.getUTCDay() || 7;
-	const jan4 = new Date(Date.UTC(year, 0, 4));
-	const jan4Day = jan4.getUTCDay() || 7;
-	const startOfIsoYear = new Date(jan4.getTime() - (jan4Day - 1) * 86_400_000);
-	const weekMs = localDate.getTime() - startOfIsoYear.getTime();
-	let weekNumber = Math.floor(weekMs / 604_800_000) + 1;
+	for (let m = 1; m < month; m++) ordinal += daysPerMonth[m - 1] ?? 31;
+	const weekday = d.getUTCDay() || 7;
+	// The ISO week belongs to the year its Thursday falls in.
+	const thursday = ordinal + 4 - weekday;
+	const daysInYear = isLeapYear ? 366 : 365;
 	let weekYear = year;
-	const isoWeeksInYear = (y: number): number => {
-		const j1 = new Date(Date.UTC(y, 0, 1)).getUTCDay();
-		const d31 = new Date(Date.UTC(y, 11, 31)).getUTCDay();
-		return j1 === 4 || d31 === 4 ? 53 : 52;
-	};
-	if (weekNumber < 1) {
-		weekYear--;
-		weekNumber = isoWeeksInYear(weekYear);
-	} else if (weekNumber > isoWeeksInYear(year)) {
-		weekYear++;
-		weekNumber = 1;
+	let thursdayOrdinal = thursday;
+	if (thursday < 1) {
+		weekYear = year - 1;
+		thursdayOrdinal = thursday + (isLeapYearOf(weekYear) ? 366 : 365);
+	} else if (thursday > daysInYear) {
+		weekYear = year + 1;
+		thursdayOrdinal = thursday - daysInYear;
 	}
 	return {
 		year,
 		month,
 		day,
-		hour,
-		minute,
-		second,
-		millisecond,
+		hour: d.getUTCHours(),
+		minute: d.getUTCMinutes(),
+		second: d.getUTCSeconds(),
+		millisecond: d.getUTCMilliseconds(),
 		weekday,
-		weekNumber,
+		weekNumber: Math.ceil(thursdayOrdinal / 7),
 		weekYear,
 		ordinal,
 		quarter: Math.ceil(month / 3),
-		daysInMonth,
+		daysInMonth: daysPerMonth[month - 1] ?? 31,
 		daysInYear,
 		isLeapYear,
 	};
@@ -873,8 +861,13 @@ function assertZone(zone: string): void {
 // ─── DateTime class ──────────────────────────────────────────
 
 export class DateTime {
-	#iso: string;
+	/** The instant, in epoch milliseconds. */
+	#ms: number;
 	#zone: string;
+	/** The three below are read from `#ms` and `#zone` on first use. */
+	#isoText: string | undefined;
+	#offsetMinutes: number | undefined;
+	#parts: CalendarParts | undefined;
 	/** Locale for names in `toFormat` and for `toLocaleString`; en-US unless set. */
 	#locale = "en-US";
 
@@ -884,20 +877,52 @@ export class DateTime {
 	 */
 	constructor(input: string | Date = new Date(), zone = "UTC") {
 		assertZone(zone);
-		this.#iso = toIso(input, zone);
+		this.#ms = toMs(input, zone);
 		this.#zone = zone;
 	}
 
 	static from(input: DateInput): DateTime {
-		if (input instanceof DateTime) return input.#derive(input.#iso);
-		return new DateTime(toIso(input));
+		if (input instanceof DateTime) return input.#derive(input.#ms);
+		return new DateTime(input);
 	}
 
 	/** A value derived from this one: same zone (unless given) and locale. */
-	#derive(input: string | Date, zone = this.#zone): DateTime {
-		const out = new DateTime(input, zone);
+	#derive(input: number | string | Date, zone = this.#zone): DateTime {
+		const out = new DateTime(
+			typeof input === "number" ? new Date(input) : input,
+			zone,
+		);
 		out.#locale = this.#locale;
 		return out;
+	}
+
+	/** The canonical UTC text of the instant, as the engine takes it. */
+	get #iso(): string {
+		this.#isoText ??= new Date(this.#ms).toISOString();
+		return this.#isoText;
+	}
+
+	/** The calendar on this value's wall clock; shared, so never handed out. */
+	get #calendar(): CalendarParts {
+		this.#parts ??= calendarPartsOf(this.#wallMs());
+		return this.#parts;
+	}
+
+	#wallMs(): number {
+		if (this.#zone === "UTC") return this.#ms;
+		if (this.#ms >= WHOLE_MINUTE_OFFSETS_FROM_MS) {
+			return this.#ms + this.offset * 60_000;
+		}
+		// `1911-03-10T23:50:39.000+00:09`: the clock keeps the seconds the
+		// written offset drops.
+		const { iso } = nativeChronos().toZone(this.#iso, this.#zone);
+		const seconds = /^\d{4}-/.test(iso)
+			? Date.parse(`${iso.slice(0, 19)}Z`)
+			: Number.NaN;
+		if (Number.isNaN(seconds)) {
+			throw new E_CHRONOS_INTERNAL([`Cannot parse ISO for calendar: ${iso}`]);
+		}
+		return seconds + new Date(this.#ms).getUTCMilliseconds();
 	}
 
 	/** Now, or the given wall clock, in the host's zone (Luxon's `DateTime.local`). */
@@ -1009,7 +1034,7 @@ export class DateTime {
 		};
 		assertWallClock(c, JSON.stringify(obj));
 		return new DateTime(
-			isoOfMs(wallClockMs(c, zone), () => JSON.stringify(obj)),
+			new Date(heldMs(wallClockMs(c, zone), () => JSON.stringify(obj))),
 			zone,
 		);
 	}
@@ -1081,10 +1106,7 @@ export class DateTime {
 			text,
 		);
 		const ms = instantOfParsed(clock, parsed, wallZone);
-		const out = new DateTime(
-			isoOfMs(ms, () => `'${text}'`),
-			zone,
-		);
+		const out = new DateTime(new Date(heldMs(ms, () => `'${text}'`)), zone);
 		out.#locale = locale;
 		return out;
 	}
@@ -1096,7 +1118,8 @@ export class DateTime {
 	}
 	get offset(): number {
 		if (this.#zone === "UTC") return 0;
-		return nativeChronos().zoneOffset(this.#iso, this.#zone);
+		this.#offsetMinutes ??= nativeChronos().zoneOffset(this.#iso, this.#zone);
+		return this.#offsetMinutes;
 	}
 
 	/**
@@ -1105,11 +1128,11 @@ export class DateTime {
 	 */
 	setZone(zone: string, options: { keepLocalTime?: boolean } = {}): DateTime {
 		assertZone(zone);
-		if (!options.keepLocalTime) return this.#derive(this.#iso, zone);
-		return this.#derive(new Date(wallClockMs(this.calendar, zone)), zone);
+		if (!options.keepLocalTime) return this.#derive(this.#ms, zone);
+		return this.#derive(new Date(wallClockMs(this.#calendar, zone)), zone);
 	}
 	toUTC(): DateTime {
-		return this.#derive(this.#iso, "UTC");
+		return this.#derive(this.#ms, "UTC");
 	}
 
 	get locale(): string {
@@ -1127,7 +1150,7 @@ export class DateTime {
 		if (canonical === undefined) {
 			throw new E_CHRONOS_INVALID_LOCALE([locale]);
 		}
-		const out = this.#derive(this.#iso);
+		const out = this.#derive(this.#ms);
 		out.#locale = canonical;
 		return out;
 	}
@@ -1153,7 +1176,7 @@ export class DateTime {
 		second?: number;
 		millisecond?: number;
 	}): DateTime {
-		const c = this.calendar;
+		const c = this.#calendar;
 		const mixed: WallClock = {
 			year: values.year ?? c.year,
 			month: values.month ?? c.month,
@@ -1250,17 +1273,19 @@ export class DateTime {
 				`plus(${amount}, '${unit}') is out of range: years are limited to 0000-9999`,
 			]);
 		}
-		const n = nativeChronos();
-		const shifted =
-			whole === 0
-				? this.#iso
-				: this.#zone !== "UTC" && isCalendarUnit(unit)
-					? n.addInZone(this.#iso, whole, unit, this.#zone)
-					: n.add(this.#iso, whole, unit);
-		const fraction = amount - whole;
-		if (fraction === 0) return this.#derive(shifted);
-		return this.#derive(
-			new Date(Date.parse(shifted) + Math.round(fraction * unitMs)),
+		const shifted = whole === 0 ? this.#ms : this.#shift(whole, unit);
+		return this.#derive(shifted + Math.round((amount - whole) * unitMs));
+	}
+
+	#shift(whole: number, unit: DateUnit): number {
+		if (this.#zone !== "UTC" && isCalendarUnit(unit)) {
+			return Date.parse(
+				nativeChronos().addInZone(this.#iso, whole, unit, this.#zone),
+			);
+		}
+		return (
+			addUtc(this.#ms, whole, unit) ??
+			Date.parse(nativeChronos().add(this.#iso, whole, unit))
 		);
 	}
 	minus(amount: number, unit: DateUnit): DateTime;
@@ -1337,11 +1362,12 @@ export class DateTime {
 
 	/** `this - other` in one unit, as a fractional number (calendar-aware). */
 	#diffNumber(other: DateTime, unit: DurationUnit): number {
-		const n = nativeChronos();
 		const singular = unit.slice(0, -1);
-		return CALENDAR_UNITS.has(unit)
-			? n.diffInZone(this.#iso, other.#iso, singular, this.#zone)
-			: n.diff(this.#iso, other.#iso, unit);
+		const n = nativeChronos();
+		if (!CALENDAR_UNITS.has(unit)) return n.diff(this.#iso, other.#iso, unit);
+		const days =
+			this.#zone === "UTC" ? diffUtc(this.#ms, other.#ms, singular) : undefined;
+		return days ?? n.diffInZone(this.#iso, other.#iso, singular, this.#zone);
 	}
 
 	// ─── Comparison ─────────────────────────────────────────
@@ -1354,12 +1380,12 @@ export class DateTime {
 	equals(other: DateInput): boolean {
 		if (other instanceof DateTime) {
 			return (
-				this.#iso === other.#iso &&
+				this.#ms === other.#ms &&
 				this.#zone === other.#zone &&
 				this.#locale === other.#locale
 			);
 		}
-		return this.#iso === toIso(other);
+		return this.#ms === toMs(other);
 	}
 	isBefore(other: DateInput): boolean {
 		return toMs(this) < toMs(other);
@@ -1381,34 +1407,37 @@ export class DateTime {
 	/**
 	 * Truncate to the start of `unit`.
 	 *
-	 * Both the UTC and the zoned path go through the SAME Rust routine. The
-	 * zoned one used to be a hand-written switch here, and the two drifted:
-	 * `second` was added to one and not the other, so the same call answered
-	 * differently depending on the zone.
+	 * A zoned value goes through the engine, and so does a unit `startOfUtc`
+	 * does not know; a test holds `startOfUtc` to the engine's answers, so the
+	 * two cannot drift.
 	 */
 	startOf(unit: BoundUnit): DateTime {
-		const n = nativeChronos();
+		if (this.#zone === "UTC") {
+			return this.#derive(
+				startOfUtc(this.#ms, unit) ?? nativeChronos().startOf(this.#iso, unit),
+			);
+		}
 		return this.#derive(
-			this.#zone === "UTC"
-				? n.startOf(this.#iso, unit)
-				: n.startOfInZone(this.#iso, unit, this.#zone),
+			nativeChronos().startOfInZone(this.#iso, unit, this.#zone),
 		);
 	}
 
 	/** The last instant of `unit` — see {@link startOf} on the shared routine. */
 	endOf(unit: BoundUnit): DateTime {
-		const n = nativeChronos();
+		if (this.#zone === "UTC") {
+			return this.#derive(
+				endOfUtc(this.#ms, unit) ?? nativeChronos().endOf(this.#iso, unit),
+			);
+		}
 		return this.#derive(
-			this.#zone === "UTC"
-				? n.endOf(this.#iso, unit)
-				: n.endOfInZone(this.#iso, unit, this.#zone),
+			nativeChronos().endOfInZone(this.#iso, unit, this.#zone),
 		);
 	}
 
 	// ─── Range ──────────────────────────────────────────────
 
 	isWithin(range: DateRange, options: RangeCompareOptions = {}): boolean {
-		return rangeContains(range, { start: this.#iso, end: this.#iso }, options);
+		return rangeContains(range, { start: this, end: this }, options);
 	}
 
 	// ─── Formatting ─────────────────────────────────────────
@@ -1425,7 +1454,10 @@ export class DateTime {
 				pattern,
 			);
 		}
-		return nativeChronos().format(this.#iso, pattern);
+		if (typeof pattern !== "string") {
+			return nativeChronos().format(this.#iso, pattern);
+		}
+		return formatFromIsoString(`${this.#iso.slice(0, -1)}+00:00`, pattern);
 	}
 
 	/**
@@ -1440,8 +1472,8 @@ export class DateTime {
 	/** `allowZ`: a UTC value writes its offset as `Z` (ISO and SQL output). */
 	#luxonFormat(pattern: string, allowZ = true): string {
 		return formatLuxon(pattern, {
-			parts: this.calendar,
-			ts: this.toMillis(),
+			parts: this.#calendar,
+			ts: this.#ms,
 			offset: this.offset,
 			zone: this.#zone,
 			locale: this.#locale,
@@ -1450,7 +1482,7 @@ export class DateTime {
 	}
 
 	toDate(): Date {
-		return new Date(this.#iso);
+		return new Date(this.#ms);
 	}
 
 	/**
@@ -1514,7 +1546,7 @@ export class DateTime {
 		return this.toISO();
 	}
 	toMillis(): number {
-		return new Date(this.#iso).getTime();
+		return this.#ms;
 	}
 	/** Epoch milliseconds, so `a < b` and `a - b` work as with Luxon. */
 	valueOf(): number {
@@ -1592,57 +1624,52 @@ export class DateTime {
 	// ─── Calendar accessors ─────────────────────────────────
 
 	get calendar(): CalendarParts {
-		if (this.#zone !== "UTC") {
-			return calendarPartsFromIso(
-				nativeChronos().toZone(this.#iso, this.#zone).iso,
-			);
-		}
-		return nativeChronos().calendarParts(this.#iso);
+		return { ...this.#calendar };
 	}
 	get weekday(): number {
-		return this.calendar.weekday;
+		return this.#calendar.weekday;
 	}
 	get weekNumber(): number {
-		return this.calendar.weekNumber;
+		return this.#calendar.weekNumber;
 	}
 	get weekYear(): number {
-		return this.calendar.weekYear;
+		return this.#calendar.weekYear;
 	}
 	get ordinal(): number {
-		return this.calendar.ordinal;
+		return this.#calendar.ordinal;
 	}
 	get quarter(): number {
-		return this.calendar.quarter;
+		return this.#calendar.quarter;
 	}
 	get daysInMonth(): number {
-		return this.calendar.daysInMonth;
+		return this.#calendar.daysInMonth;
 	}
 	get daysInYear(): number {
-		return this.calendar.daysInYear;
+		return this.#calendar.daysInYear;
 	}
 	get isInLeapYear(): boolean {
-		return this.calendar.isLeapYear;
+		return this.#calendar.isLeapYear;
 	}
 	get year(): number {
-		return this.calendar.year;
+		return this.#calendar.year;
 	}
 	get month(): number {
-		return this.calendar.month;
+		return this.#calendar.month;
 	}
 	get day(): number {
-		return this.calendar.day;
+		return this.#calendar.day;
 	}
 	get hour(): number {
-		return this.calendar.hour;
+		return this.#calendar.hour;
 	}
 	get minute(): number {
-		return this.calendar.minute;
+		return this.#calendar.minute;
 	}
 	get second(): number {
-		return this.calendar.second;
+		return this.#calendar.second;
 	}
 	get millisecond(): number {
-		return this.calendar.millisecond;
+		return this.#calendar.millisecond;
 	}
 }
 
