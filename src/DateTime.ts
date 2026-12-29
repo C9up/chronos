@@ -54,21 +54,9 @@ import {
 } from "./utc.js";
 
 export type DateUnit =
-	| "second"
-	| "minute"
-	| "hour"
-	| "day"
-	| "week"
-	| "month"
-	| "year";
+	"second" | "minute" | "hour" | "day" | "week" | "month" | "year";
 export type BoundUnit =
-	| "second"
-	| "minute"
-	| "hour"
-	| "day"
-	| "week"
-	| "month"
-	| "year";
+	"second" | "minute" | "hour" | "day" | "week" | "month" | "year";
 export type DateInput = string | Date | DateTime;
 export interface DateRange {
 	start: DateInput;
@@ -481,13 +469,7 @@ const CALENDAR_UNITS: ReadonlySet<DurationUnit> = new Set([
 
 /** A unit `toRelative` and `toRelativeCalendar` can count in. */
 export type RelativeUnit =
-	| "years"
-	| "months"
-	| "weeks"
-	| "days"
-	| "hours"
-	| "minutes"
-	| "seconds";
+	"years" | "months" | "weeks" | "days" | "hours" | "minutes" | "seconds";
 export type RelativeUnitLike =
 	| RelativeUnit
 	| "year"
